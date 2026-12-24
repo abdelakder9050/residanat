@@ -1,7 +1,8 @@
 /* Résidanat 2027 — app installée (téléphone et PC).
    Ce fichier ne touche pas au programme. Il donne seulement à l’app le service « en ligne »
    qu’elle utilise déjà dans Claude (window.claude.use("db") et use("user")), ici avec ton
-   Firebase, et il relaie le chrono et deux rappels vers les notifications du téléphone. */
+   Firebase, et il relaie le chrono et deux rappels vers les notifications du téléphone
+   (et, sur PC, vers les notifications de Windows par la coque de l’app). */
 (function () {
   "use strict";
   var CFG = { apiKey: "AIzaSyBVXAdXlPa_axYJOqrhhwCcj1I941TdgQI", projectId: "residanat-a3fba" };
@@ -268,13 +269,30 @@
     var m = o.m, t = +o.end, now = Date.now();
     while (t <= now) { m = m === "w" ? "r" : "w"; t += (m === "w" ? 3000 : 600) * 1000; }   /* comme l'app : rattrape les phases passées */
     try { if (N.live) N.live(phaseLabel(m), t); } catch (e) {}
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < 16; i++) {          /* 16 fins de bloc/pause programmées d'avance : 8 h de chrono sans rouvrir l'app */
       var tx = tmrText(m === "w"), nm2 = m === "w" ? "r" : "w", nend = t + (nm2 === "w" ? 3000 : 600) * 1000;
       try { if (N.chrono) N.chrono("tmr" + i, t, tx[0], tx[1], phaseLabel(nm2), nend); else N.schedule("tmr" + i, t, tx[0], tx[1], "chrono"); } catch (e) {}
       m = nm2; t = nend;
     }
   }
   /* ---------- PC : notifications de Windows tant que l’app est ouverte (même réduite) ---------- */
+  /* L'app PC (1.1 et plus) est une petite coque locale qui affiche ce site dans un cadre : elle reçoit
+     les notifications par message et les montre avec Windows. Sans coque, on garde le bip du chrono. */
+  var BR = { ok: false, org: null }, FRAMED = false;
+  try { FRAMED = window.parent !== window; } catch (e) { FRAMED = true; }
+  if (!N && FRAMED) {
+    window.addEventListener("message", function (e) {
+      try {
+        if (e.source !== window.parent || !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(e.origin)) return;
+        if (e.data && e.data.res27 === "shell" && e.data.ok) { BR.ok = true; BR.org = e.origin; }
+      } catch (x) {}
+    });
+    try { window.parent.postMessage({ res27: "hello" }, "*"); } catch (e) {}
+  }
+  function brShow(id, title, body) {
+    if (!BR.ok) return false;
+    try { window.parent.postMessage({ res27: "notify", id: id, t: title, b: body }, BR.org); return true; } catch (e) { return false; }
+  }
   var PCN = "res27pcn";
   function pcCan() { return !N && typeof Notification !== "undefined"; }
   function pcShow(id, title, body) {
@@ -283,11 +301,10 @@
     done[id] = Date.now();
     var now = Date.now(); Object.keys(done).forEach(function (k) { if (now - done[k] > 3 * 86400000) delete done[k]; });
     try { localStorage.setItem(PCN, JSON.stringify(done)); } catch (e) {}
-    var shown = false;
-    try { if (pcCan() && Notification.permission === "granted") { new Notification(title, { body: body, tag: id, icon: "icon-512.png" }); shown = true; } } catch (e) {}
-    if (!shown && id.indexOf("tmr") === 0) beep();
+    if (!brShow(id, title, body)) { try { if (pcCan() && Notification.permission === "granted") new Notification(title, { body: body, tag: id, icon: "icon-512.png" }); } catch (e) {} }
+    if (id.indexOf("tmr") === 0) beep();      /* la fin d'un bloc ou d'une pause sonne toujours sur le PC */
   }
-  function pcAsk() { try { if (pcCan() && Notification.permission === "default") Notification.requestPermission(); } catch (e) {} }
+  function pcAsk() { try { if (!FRAMED && pcCan() && Notification.permission === "default") Notification.requestPermission(); } catch (e) {} }
   function phaseLabel(m) { return m === "w" ? "⏱ Bloc de travail · 50 min" : "☕ Pause · 10 min"; }
   /* bouton « ⏸ Pause » de la notification : met le chrono de l'app en pause */
   function act() {
@@ -470,21 +487,75 @@
     wkSave(w);
     return w;
   }
-  function wkFill(force) {
+  /* Téléphone + PC : chaque appareil publie ses propres minutes (users/{uid}/wk/{appareil}) ;
+     le chiffre du jour est la somme des appareils. Un chiffre que tu as écrit toi-même n'est jamais changé,
+     et le total ne fait que monter. */
+  var LSD = "res27dev", LSWC = "res27wkc", LSWP = "res27wkp";
+  function wkDev() {
+    var d = null;
+    try { d = localStorage.getItem(LSD); if (!d) { d = "d" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); localStorage.setItem(LSD, d); } } catch (e) { d = "d0"; }
+    return d;
+  }
+  function wkOn() { return CONFIGURED && !!A && !(typeof TEST != "undefined" && TEST); }
+  function wkBase() { return FSB + "projects/" + CFG.projectId + "/databases/(default)/documents/users/" + encodeURIComponent(A.uid) + "/wk"; }
+  function wkMins(w, k) { return Math.round((w.d[k] || 0) / 60); }
+  function wkCache() { try { return JSON.parse(localStorage.getItem(LSWC) || "null") || { v: {}, rt: 0 }; } catch (e) { return { v: {}, rt: 0 }; } }
+  function wkMine(w) {
+    var lim = new Date(Date.now() - 14 * 86400e3).toLocaleDateString("sv-SE"), d = {}, af = {};
+    Object.keys(w.d || {}).forEach(function (k) { var m = wkMins(w, k); if (k >= lim && m > 0) d[k] = m; });
+    Object.keys(w.af || {}).forEach(function (k) { if (k >= lim) af[k] = w.af[k]; });
+    return { d: d, af: af };
+  }
+  function wkPush(force) {
+    if (!wkOn()) return Promise.resolve();
+    var me = wkMine(wkLoad()), last = null, k = new Date().toLocaleDateString("sv-SE");
+    try { last = JSON.parse(localStorage.getItem(LSWP) || "null"); } catch (e) {}
+    var a = (me.d[k] || 0), b = last ? (last.d[k] || 0) : 0;
+    var changed = !last || JSON.stringify(last.af) !== JSON.stringify(me.af) ||
+      Object.keys(me.d).some(function (x) { return x !== k && last.d[x] !== me.d[x]; }) || a - b >= 5 || (force && a !== b);
+    if (!changed) return Promise.resolve();
+    return fsReq("PATCH", wkBase() + "/" + wkDev(), { fields: { j: { stringValue: JSON.stringify({ d: me.d, af: me.af, at: Date.now() }) } } }).then(function () {
+      try { localStorage.setItem(LSWP, JSON.stringify(me)); } catch (e) {}
+    }).catch(function () {});
+  }
+  function wkPull(force) {
+    var c = wkCache();
+    if (!wkOn() || (!force && Date.now() - c.rt < 120000)) return Promise.resolve(c);
+    return fsReq("GET", wkBase() + "?pageSize=50").then(function (j) {
+      var v = {}, me = wkDev();
+      ((j && j.documents) || []).forEach(function (doc) {
+        var id = doc.name.split("/").pop(); if (id === me) return;
+        try { var o = JSON.parse(doc.fields.j.stringValue); v[id] = { d: o.d || {}, af: o.af || {}, at: +o.at || 0 }; } catch (e) {}
+      });
+      c = { v: v, rt: Date.now() }; try { localStorage.setItem(LSWC, JSON.stringify(c)); } catch (e) {}
+      return c;
+    }).catch(function () { return c; });
+  }
+  function wkApply(c, force) {
     try {
-      if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST) || typeof realDay != "function" || typeof iso != "function") return;
-      var w = wkTick(), k = iso(realDay()), mins = Math.round((w.d[new Date().toLocaleDateString("sv-SE")] || 0) / 60);
-      if (k !== new Date().toLocaleDateString("sv-SE")) return;
-      var L = S.log && S.log[k], cur0 = L && L.m != null ? String(L.m) : "", auto = w.af[k] != null ? String(w.af[k]) : null;
-      var mine = cur0 === "" || (auto !== null && cur0 === auto);
-      if (mins > 0 && mine && String(mins) !== cur0 && (force || cur0 === "" || mins - (+cur0 || 0) >= 5)) {
+      if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST)) return;
+      var k = iso(realDay()); if (k !== new Date().toLocaleDateString("sv-SE")) return;
+      var w = wkLoad(), tot = wkMins(w, k), autos = {};
+      if (w.af[k] != null) autos[String(w.af[k])] = 1;
+      if (wkOn()) Object.keys((c && c.v) || {}).forEach(function (id) { var o = c.v[id]; tot += +(o.d && o.d[k]) || 0; if (o.af && o.af[k] != null) autos[String(o.af[k])] = 1; });
+      var L = S.log && S.log[k], cur0 = L && L.m != null ? String(L.m) : "";
+      var mine = cur0 === "" || autos[cur0] === 1, up = tot - (+cur0 || 0);
+      if (tot > 0 && mine && up > 0 && (force || cur0 === "" || up >= 5)) {
         var lm = document.getElementById("lm");
         if (lm && typeof cur != "undefined" && cur === realDay()) {
-          lm.value = String(mins); lm.dispatchEvent(new Event("input", { bubbles: true }));   /* même chemin que si tu l'écrivais */
-          w.af[k] = mins; wkSave(w);
+          lm.value = String(tot); lm.dispatchEvent(new Event("input", { bubbles: true }));   /* même chemin que si tu l'écrivais */
+          w.af[k] = tot; wkSave(w);
         }
       }
       wkChart();
+    } catch (e) {}
+  }
+  function wkFill(force) {
+    try {
+      if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST) || typeof realDay != "function" || typeof iso != "function") return;
+      wkTick();
+      wkApply(wkCache(), force);                                   /* tout de suite avec ce qu'on sait déjà */
+      if (wkOn()) wkPull(force).then(function (c) { wkApply(c, force); return wkPush(force); }).catch(function () {});
     } catch (e) {}
   }
   function wkChart() {
@@ -542,5 +613,5 @@
         } catch (e) { return Promise.reject(e); } } });
     } catch (e) {}
   }
-  window.RES_APP = { version: 1, signedIn: function () { return !!A; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+  window.RES_APP = { version: 2, signedIn: function () { return !!A; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
 })();
