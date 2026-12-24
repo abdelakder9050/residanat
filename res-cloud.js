@@ -1,0 +1,546 @@
+/* Résidanat 2027 — app installée (téléphone et PC).
+   Ce fichier ne touche pas au programme. Il donne seulement à l’app le service « en ligne »
+   qu’elle utilise déjà dans Claude (window.claude.use("db") et use("user")), ici avec ton
+   Firebase, et il relaie le chrono et deux rappels vers les notifications du téléphone. */
+(function () {
+  "use strict";
+  var CFG = { apiKey: "AIzaSyBVXAdXlPa_axYJOqrhhwCcj1I941TdgQI", projectId: "residanat-a3fba" };
+  var O = window.RES_TEST || {};                       /* adresses de test uniquement */
+  var IDT = O.idt || "https://identitytoolkit.googleapis.com/v1/accounts:";
+  var STS = O.sts || "https://securetoken.googleapis.com/v1/token";
+  var FSB = O.fs || "https://firestore.googleapis.com/v1/";
+  var LSA = "res27auth", LSK = "res27skip";
+  var N = window.ResNative || null;                    /* pont natif de l’APK (absent sur PC) */
+  var CONFIGURED = !/^__/.test(CFG.apiKey) && !/^__/.test(CFG.projectId);   /* synchronisation pas encore branchée : l'app reste sur l'appareil */
+
+  /* ---------- compte (Firebase Auth, e-mail + mot de passe) ---------- */
+  var A = null;
+  try { A = JSON.parse(localStorage.getItem(LSA) || "null"); if (!A || !A.uid || !A.rt) A = null; } catch (e) { A = null; }
+  function saveA() { try { if (A) localStorage.setItem(LSA, JSON.stringify(A)); else localStorage.removeItem(LSA); } catch (e) {} }
+
+  function post(url, body, form) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json" },
+      body: form ? body : JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { var m = (j.error && (j.error.message || j.error.status)) || ("HTTP " + r.status); var e = new Error(m); e.code = String(m); e.http = r.status; throw e; }
+        return j;
+      });
+    });
+  }
+  function signIn(email, pw, create) {
+    return post(IDT + (create ? "signUp" : "signInWithPassword") + "?key=" + CFG.apiKey,
+      { email: email, password: pw, returnSecureToken: true }).then(function (j) {
+      A = { uid: j.localId, email: j.email || email, rt: j.refreshToken, it: j.idToken, exp: Date.now() + (+j.expiresIn || 3600) * 1000 };
+      saveA(); return A;
+    });
+  }
+  var refreshing = null;
+  var DEAD = /TOKEN_EXPIRED|USER_DISABLED|USER_NOT_FOUND|INVALID_REFRESH_TOKEN|INVALID_GRANT_TYPE|MISSING_REFRESH_TOKEN/;
+  function token() {
+    if (!A) return Promise.reject(new Error("NOT_SIGNED_IN"));
+    if (A.it && Date.now() < A.exp - 120000) return Promise.resolve(A.it);
+    if (!refreshing) refreshing = post(STS + "?key=" + CFG.apiKey,
+      "grant_type=refresh_token&refresh_token=" + encodeURIComponent(A.rt), true).then(function (j) {
+      A.it = j.id_token; A.rt = j.refresh_token || A.rt; A.exp = Date.now() + (+j.expires_in || 3600) * 1000;
+      saveA(); refreshing = null; return A.it;
+    }, function (e) {
+      refreshing = null;
+      if (DEAD.test(e.code || "")) { A = null; saveA(); }   /* compte fermé : il faudra se reconnecter */
+      throw e;
+    });
+    return refreshing;
+  }
+
+  /* ---------- Firestore (REST) : users/{uid}/res/{main | m_AAAA-MM} ---------- */
+  var UT = {};               /* heure de dernière écriture vue pour chaque document */
+  var retryN = 0, retryT = 0;
+  function base(uid) { return FSB + "projects/" + CFG.projectId + "/databases/(default)/documents/users/" + encodeURIComponent(uid) + "/res"; }
+  function fsReq(method, url, body) {
+    return token().then(function (t) {
+      return fetch(url, {
+        method: method,
+        headers: { "Authorization": "Bearer " + t, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined
+      });
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { var e = new Error((j.error && (j.error.status || j.error.message)) || ("HTTP " + r.status)); e.http = r.status; throw e; }
+        return j;
+      });
+    });
+  }
+  function collection(uid) {
+    return {
+      get: function () {
+        var docs = [], seen = {};
+        function page(pt) {
+          return fsReq("GET", base(uid) + "?pageSize=300" + (pt ? "&pageToken=" + encodeURIComponent(pt) : "")).then(function (j) {
+            (j.documents || []).forEach(function (d) {
+              var id = decodeURIComponent(d.name.split("/").pop()), f = d.fields && d.fields.j, v = null;
+              try { v = f && f.stringValue != null ? JSON.parse(f.stringValue) : null; } catch (e) { v = null; }
+              UT[id] = d.updateTime; seen[id] = 1;
+              docs.push({ id: id, data: function () { return v; } });
+            });
+            return j.nextPageToken ? page(j.nextPageToken) : null;
+          });
+        }
+        return page("").then(function () {
+          Object.keys(UT).forEach(function (k) { if (!seen[k]) delete UT[k]; });
+          return { docs: docs };
+        });
+      },
+      doc: function (id) {
+        return {
+          /* écriture « seulement si personne n’a écrit depuis ma lecture » : sinon l’app relit et fusionne */
+          set: function (data) {
+            var pre = UT[id] ? "currentDocument.updateTime=" + encodeURIComponent(UT[id]) : "currentDocument.exists=false";
+            return fsReq("PATCH", base(uid) + "/" + encodeURIComponent(id) + "?" + pre,
+              { fields: { j: { stringValue: JSON.stringify(data) } } }).then(function (j) {
+              UT[id] = j.updateTime; retryN = 0; return true;
+            }, function (e) {
+              if ((e.http === 400 || e.http === 409 || e.http === 412) && retryN < 6) {
+                clearTimeout(retryT);
+                retryT = setTimeout(function () { try { if (typeof flush == "function") flush(); } catch (x) {} }, Math.min(60000, 1500 * Math.pow(2, retryN++)));
+              }
+              throw e;
+            });
+          }
+        };
+      }
+    };
+  }
+  var dbCap = {
+    collection: function (path) {
+      var m = /^data\/users\/([^/]+)\/res$/.exec(path || "");
+      if (!m) throw new Error("Chemin non prévu : " + path);
+      return collection(m[1]);
+    }
+  };
+
+  /* ---------- identité : attend la connexion (ou « Plus tard ») ---------- */
+  var waiters = [];
+  var userCap = {
+    id: function () {
+      if (A && A.uid) return Promise.resolve(A.uid);
+      var later = false; try { later = sessionStorage.getItem(LSK) === "1"; } catch (e) {}
+      if (later) return Promise.resolve(null);
+      return new Promise(function (res) { waiters.push(res); openLogin(); });
+    }
+  };
+  function settle(v) { var w = waiters; waiters = []; w.forEach(function (f) { f(v); }); }
+
+  if (CONFIGURED) window.claude = { use: function (n) { return Promise.resolve(n === "db" ? dbCap : n === "user" ? userCap : null); } };
+
+  /* ---------- écran de connexion ---------- */
+  var CSS = "#rsl{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:20px;padding-top:max(20px,env(safe-area-inset-top));background:radial-gradient(120% 80% at 50% 0%,#16414a 0%,#0b2e33 55%,#071d21 100%);color:#eaf4f2;font-family:'Figtree','Plus Jakarta Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;overflow:auto}" +
+    "#rsl .k{width:100%;max-width:380px;text-align:center}" +
+    "#rsl svg{width:84px;height:84px;margin:0 auto 14px;display:block}" +
+    "#rsl h1{margin:0;font:600 30px/1.1 'Cormorant Garamond',Georgia,serif;letter-spacing:.01em}" +
+    "#rsl .s{margin:8px 0 22px;color:#9fc4c0;font-size:14.5px;line-height:1.45}" +
+    "#rsl form{display:grid;gap:10px;text-align:left}" +
+    "#rsl label{font-size:12.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#9fc4c0}" +
+    "#rsl .f{position:relative}#rsl input{width:100%;box-sizing:border-box;margin-top:5px;padding:13px 14px;border-radius:12px;border:1px solid rgba(216,180,90,.35);background:rgba(255,255,255,.06);color:#fff;font-size:16px;outline:none}" +
+    "#rsl input:focus{border-color:#d8b45a;box-shadow:0 0 0 3px rgba(216,180,90,.18)}" +
+    "#rsl .eye{position:absolute;right:8px;bottom:8px;border:0;background:none;color:#9fc4c0;font-size:13px;padding:6px}" +
+    "#rsl .e{min-height:18px;color:#ffb4ab;font-size:13.5px;line-height:1.35}#rsl .e.ok{color:#5ee0d0}" +
+    "#rsl button.go,#rsl button.nw{width:100%;padding:14px;border-radius:12px;font-size:16px;font-weight:700;cursor:pointer}" +
+    "#rsl button.go{border:0;background:linear-gradient(135deg,#e2bc5c,#c9a04a);color:#0b2e33}" +
+    "#rsl button.nw{border:1px solid rgba(216,180,90,.55);background:transparent;color:#f3e3b8}" +
+    "#rsl button:disabled{opacity:.55}" +
+    "#rsl .l{display:flex;justify-content:space-between;margin-top:14px}#rsl .l button{border:0;background:none;color:#9fc4c0;font-size:14px;padding:6px 2px;text-decoration:underline;text-underline-offset:3px}" +
+    "#rsl .n{margin-top:18px;color:#7fa9a5;font-size:12.5px;line-height:1.4}" +
+    "#rsa{margin-top:4px}#rsa button{margin-left:6px}";
+  var LOGO = '<svg viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="rsg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f0d48a"/><stop offset="1" stop-color="#c9a04a"/></linearGradient></defs>' +
+    '<circle cx="50" cy="50" r="44" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="6"/>' +
+    '<circle cx="50" cy="50" r="44" fill="none" stroke="url(#rsg)" stroke-width="6" stroke-linecap="round" stroke-dasharray="207 277" transform="rotate(-90 50 50)"/>' +
+    '<text x="50" y="63" text-anchor="middle" font-family="Cormorant Garamond,Georgia,serif" font-size="42" font-weight="600" fill="#ffffff">R</text>' +
+    '<text x="71" y="38" text-anchor="middle" font-family="Figtree,system-ui,sans-serif" font-size="13" font-weight="800" fill="#d8b45a">27</text></svg>';
+  var FR = function (c) {
+    c = String(c || "");
+    if (/INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD|EMAIL_NOT_FOUND/.test(c)) return "E-mail ou mot de passe incorrect.";
+    if (/EMAIL_EXISTS/.test(c)) return "Ce compte existe déjà : touche « Se connecter ».";
+    if (/WEAK_PASSWORD/.test(c)) return "Mot de passe trop court : 6 caractères minimum.";
+    if (/INVALID_EMAIL|MISSING_EMAIL/.test(c)) return "Adresse e-mail invalide.";
+    if (/MISSING_PASSWORD/.test(c)) return "Écris ton mot de passe.";
+    if (/TOO_MANY_ATTEMPTS/.test(c)) return "Trop d’essais : réessaie dans quelques minutes.";
+    if (/ADMIN_ONLY_OPERATION/.test(c)) return "Les nouvelles inscriptions sont fermées : touche « Se connecter ».";
+    if (/USER_DISABLED/.test(c)) return "Ce compte est désactivé.";
+    if (/OPERATION_NOT_ALLOWED|CONFIGURATION_NOT_FOUND/.test(c)) return "La connexion par e-mail n’est pas encore activée dans Firebase.";
+    if (/API key|API_KEY/i.test(c)) return "Configuration Firebase invalide.";
+    if (/Failed to fetch|NetworkError|Load failed|network/i.test(c)) return "Pas de connexion internet : réessaie.";
+    return "Connexion impossible (" + c + ").";
+  };
+  var box = null;
+  function openLogin() {
+    if (box) return;
+    function build() {
+      var st = document.createElement("style"); st.textContent = CSS; document.head.appendChild(st);
+      box = document.createElement("div"); box.id = "rsl"; box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-label", "Connexion");
+      box.innerHTML = '<div class="k">' + LOGO + '<h1>Résidanat 2027</h1>' +
+        '<p class="s">Connecte-toi pour retrouver ta progression sur ton téléphone et sur ton PC.</p>' +
+        '<form novalidate><label>E-mail<input name="em" type="email" inputmode="email" autocomplete="username" autocapitalize="off" spellcheck="false"></label>' +
+        '<label class="f">Mot de passe<input name="pw" type="password" autocomplete="current-password"><button type="button" class="eye" aria-label="Afficher le mot de passe">Voir</button></label>' +
+        '<div class="e" role="alert"></div>' +
+        '<button type="submit" class="go">Se connecter</button><button type="button" class="nw">Créer mon compte</button></form>' +
+        '<div class="l"><button type="button" class="fg">Mot de passe oublié ?</button><button type="button" class="sk">Plus tard</button></div>' +
+        '<p class="n">Le même e-mail et le même mot de passe sur ton téléphone et sur ton PC.</p></div>';
+      document.body.appendChild(box);
+      var f = box.querySelector("form"), em = f.em, pw = f.pw, er = box.querySelector(".e"), bs = box.querySelectorAll("button");
+      function busy(b) { for (var i = 0; i < bs.length; i++) bs[i].disabled = b; }
+      function msg(t, ok) { er.textContent = t; er.className = ok ? "e ok" : "e"; }
+      function go(create) {
+        var e = em.value.trim(), p = pw.value;
+        if (!/^\S+@\S+\.\S+$/.test(e)) { msg("Adresse e-mail invalide."); em.focus(); return; }
+        if (p.length < 6) { msg("Mot de passe : 6 caractères minimum."); pw.focus(); return; }
+        busy(true); msg(create ? "Création du compte…" : "Connexion…", true);
+        signIn(e, p, create).then(function (a) {
+          try { sessionStorage.removeItem(LSK); } catch (x) {}
+          closeLogin(); settle(a.uid); acct(); askNotify();
+        }, function (x) { busy(false); msg(FR(x.code || x.message)); });
+      }
+      f.addEventListener("submit", function (ev) { ev.preventDefault(); go(false); });
+      box.querySelector(".nw").onclick = function () { go(true); };
+      box.querySelector(".eye").onclick = function () { var v = pw.type === "password"; pw.type = v ? "text" : "password"; this.textContent = v ? "Cacher" : "Voir"; };
+      box.querySelector(".fg").onclick = function () {
+        var e = em.value.trim(); if (!/^\S+@\S+\.\S+$/.test(e)) { msg("Écris d’abord ton e-mail ci-dessus."); em.focus(); return; }
+        busy(true);
+        post(IDT + "sendOobCode?key=" + CFG.apiKey, { requestType: "PASSWORD_RESET", email: e }).then(function () {
+          busy(false); msg("E-mail envoyé : ouvre le lien pour choisir un nouveau mot de passe.", true);
+        }, function (x) { busy(false); msg(FR(x.code || x.message)); });
+      };
+      box.querySelector(".sk").onclick = function () { try { sessionStorage.setItem(LSK, "1"); } catch (x) {} closeLogin(); settle(null); askNotify(); };
+      setTimeout(function () { try { em.focus(); } catch (x) {} }, 60);
+    }
+    if (document.body) build(); else document.addEventListener("DOMContentLoaded", build);
+  }
+  function closeLogin() { if (box) { box.remove(); box = null; } }
+
+  /* ligne « compte » dans Réglages, juste sous l’état de la sauvegarde en ligne */
+  function acct() {
+    if (!CONFIGURED) return;
+    var sy = document.getElementById("sy"); if (!sy) return;
+    var p = document.getElementById("rsa");
+    if (!p) { p = document.createElement("p"); p.id = "rsa"; p.className = "mu"; sy.parentNode.insertBefore(p, sy.nextSibling); }
+    p.textContent = "";
+    if (A) {
+      p.appendChild(document.createTextNode("Compte : " + A.email));
+      var b = document.createElement("button"); b.className = "mini"; b.textContent = "Se déconnecter";
+      b.onclick = function () {
+        if (!b.dataset.arm) { b.dataset.arm = "1"; b.textContent = "Confirmer la déconnexion"; setTimeout(function () { if (b.dataset.arm) { delete b.dataset.arm; b.textContent = "Se déconnecter"; } }, 5000); return; }
+        try { if (typeof flushNow == "function") flushNow(); } catch (x) {}
+        setTimeout(function () { A = null; saveA(); location.reload(); }, 1200);
+      };
+      p.appendChild(b);
+    } else {
+      var c = document.createElement("button"); c.className = "mini"; c.textContent = "☁️ Se connecter pour synchroniser";
+      c.onclick = function () { try { sessionStorage.removeItem(LSK); } catch (x) {} location.reload(); };
+      p.appendChild(c);
+    }
+    try { if (N && N.version) { var vv = document.createElement("span"); vv.style.cssText = "display:block;font-size:12px;opacity:.7;margin-top:2px"; vv.textContent = "Version : " + N.version(); p.appendChild(vv); } } catch (x) {}
+  }
+
+  /* ---------- notifications du téléphone (APK seulement) ---------- */
+  function askNotify() { try { if (N && localStorage.getItem("res27np") !== "1") { localStorage.setItem("res27np", "1"); N.askNotify(); } } catch (e) {} }
+
+  /* chrono : 50 min de travail / 10 min de pause, comme dans l’app ; il sonne même app fermée */
+  var lastT;
+  function beep() {
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext; if (!Ctx) return;
+      var c = new Ctx(), t = c.currentTime;
+      [0, 0.28, 0.56].forEach(function (d) { var o = c.createOscillator(), g = c.createGain(); o.frequency.value = 880; g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.25, t + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.22); o.connect(g); g.connect(c.destination); o.start(t + d); o.stop(t + d + 0.24); });
+      setTimeout(function () { try { c.close(); } catch (e) {} }, 1500);
+    } catch (e) {}
+  }
+  function tmrSync() {
+    var raw = null; try { raw = localStorage.getItem("res27tmr"); } catch (e) {}
+    if (raw === lastT) return;
+    var prev = null, o = null;
+    try { prev = JSON.parse(lastT || "null"); } catch (e) {}
+    try { o = JSON.parse(raw || "null"); } catch (e) {}
+    var first = lastT === undefined; lastT = raw;
+    if (!N) { if (!first && prev && o && prev.run && o.run && prev.m !== o.m) { var x = tmrText(prev.m === "w"); pcShow("tmr" + (+prev.end), x[0], x[1]); } return; }
+    try { N.cancel("tmr"); } catch (e) {}
+    if (!o || !o.run || !(+o.end > 0) || (o.m !== "w" && o.m !== "r")) { try { if (N.liveClear) N.liveClear(); } catch (e) {} return; }
+    var m = o.m, t = +o.end, now = Date.now();
+    while (t <= now) { m = m === "w" ? "r" : "w"; t += (m === "w" ? 3000 : 600) * 1000; }   /* comme l'app : rattrape les phases passées */
+    try { if (N.live) N.live(phaseLabel(m), t); } catch (e) {}
+    for (var i = 0; i < 6; i++) {
+      var tx = tmrText(m === "w"), nm2 = m === "w" ? "r" : "w", nend = t + (nm2 === "w" ? 3000 : 600) * 1000;
+      try { if (N.chrono) N.chrono("tmr" + i, t, tx[0], tx[1], phaseLabel(nm2), nend); else N.schedule("tmr" + i, t, tx[0], tx[1], "chrono"); } catch (e) {}
+      m = nm2; t = nend;
+    }
+  }
+  /* ---------- PC : notifications de Windows tant que l’app est ouverte (même réduite) ---------- */
+  var PCN = "res27pcn";
+  function pcCan() { return !N && typeof Notification !== "undefined"; }
+  function pcShow(id, title, body) {
+    var done = {}; try { done = JSON.parse(localStorage.getItem(PCN) || "{}"); } catch (e) {}
+    if (done[id]) return;
+    done[id] = Date.now();
+    var now = Date.now(); Object.keys(done).forEach(function (k) { if (now - done[k] > 3 * 86400000) delete done[k]; });
+    try { localStorage.setItem(PCN, JSON.stringify(done)); } catch (e) {}
+    var shown = false;
+    try { if (pcCan() && Notification.permission === "granted") { new Notification(title, { body: body, tag: id, icon: "icon-512.png" }); shown = true; } } catch (e) {}
+    if (!shown && id.indexOf("tmr") === 0) beep();
+  }
+  function pcAsk() { try { if (pcCan() && Notification.permission === "default") Notification.requestPermission(); } catch (e) {} }
+  function phaseLabel(m) { return m === "w" ? "⏱ Bloc de travail · 50 min" : "☕ Pause · 10 min"; }
+  /* bouton « ⏸ Pause » de la notification : met le chrono de l'app en pause */
+  function act() {
+    try {
+      var a = N && N.takeAction ? N.takeAction() : "";
+      if (a === "pause" && typeof T != "undefined" && T && T.h) { var g = document.getElementById("go"); if (g) g.click(); }
+    } catch (e) {}
+  }
+  function tmrText(toPause) {
+    return toPause ? ["⏸ Pause · 10 min", "Bloc de 50 minutes terminé : pause de 10 minutes."] : ["▶ Au travail · 50 min", "Pause terminée : nouveau bloc de 50 minutes."];
+  }
+  function pcTick() {
+    if (!pcCan()) return;
+    var now = Date.now(), o = null;
+    try { o = JSON.parse(localStorage.getItem("res27tmr") || "null"); } catch (e) {}
+    if (o && o.run && +o.end > 0 && +o.end <= now && now - +o.end < 600000 && (o.m === "w" || o.m === "r")) { var x = tmrText(o.m === "w"); pcShow("tmr" + (+o.end), x[0], x[1]); }
+    remList().forEach(function (r) { if (now >= r.at && now - r.at < 600000) pcShow(r.id + "@" + r.at, r.t, r.b); });
+  }
+
+  /* rappels : jour de garde (avant le départ) et bilan du soir ; calculés sans rien changer au programme */
+  function at(isoDay, hm) { var d = isoDay.split("-"), h = hm.split(":"); return new Date(+d[0], +d[1] - 1, +d[2], +h[0], +h[1], 0, 0).getTime(); }
+  /* heure du bilan : lue sur ta journée affichée (aujourd'hui), sinon post-garde 21:30 (21:50 les post-gardes avec salle), repos 22:05 */
+  function bilanHM(d, t) {
+    try {
+      if (typeof realDay == "function" && d === realDay() && typeof cur != "undefined" && cur === d) {
+        var rows = document.querySelectorAll(".tline > *");
+        for (var i = 0; i < rows.length; i++) { var m = /^\s*(\d\d:\d\d)[^\n]*Bilan du soir/.exec(rows[i].textContent || ""); if (m) return m[1]; }
+      }
+      if (t === "P") return (typeof RX0 != "undefined" && d >= RX0 && typeof gymEligD == "function" && gymEligD(S, d)) ? "21:50" : "21:30";
+    } catch (e) {}
+    return t === "P" ? "21:30" : "22:05";
+  }
+  function remList() {
+    var L = [];
+    try {
+      if (typeof S == "undefined" || !S || typeof ty != "function" || typeof realDay != "function" || typeof iso != "function" || typeof dn != "function") return L;
+      if (typeof TEST != "undefined" && TEST) return L;
+      var r0 = realDay(), ex = S.exam ? dn(S.exam) : r0 + 8;
+      for (var i = 0; i < 8 && r0 + i < ex; i++) {
+        var d = r0 + i, k = iso(d), t;
+        try { t = ty(S, d); } catch (e) { continue; }
+        if (t === "G") {
+          var names = "";
+          try { if (S.grs && S.grs.k === k && Array.isArray(S.grs.l) && typeof C != "undefined") names = S.grs.l.map(function (c) { return C[c] && C[c].c; }).filter(Boolean).join(" · "); } catch (e) {}
+          L.push({ id: "remG" + i, at: at(k, "15:00"), t: "🏥 Garde aujourd’hui · départ 16 h",
+            b: names ? "Imprime tes résumés avant de partir : " + names + "." : "Ouvre l’app : tes résumés à imprimer avant de partir." });
+        } else {
+          L.push({ id: "remB" + i, at: at(k, bilanHM(d, t)), t: "🌙 Bilan du soir", b: "Coche ce que tu as fait aujourd’hui : l’app reporte le reste." });
+        }
+      }
+    } catch (e) {}
+    return L;
+  }
+  function remSync() {
+    if (!N) return;
+    try {
+      if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST)) return;
+      N.cancel("rem");
+      var now = Date.now();
+      remList().forEach(function (r) { if (r.at > now) N.schedule(r.id, r.at, r.t, r.b, "rappels"); });
+    } catch (e) {}
+  }
+
+  /* ---------- sauvegarde automatique : une par jour, 14 jours gardés (sur l'appareil, et en ligne quand la synchro est branchée) ---------- */
+  var BKN = 14;
+  function dayKey() { return new Date().toLocaleDateString("sv-SE"); }
+  function idb() {
+    return new Promise(function (res, rej) {
+      var r = indexedDB.open("res27bk", 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore("b"); };
+      r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); };
+    });
+  }
+  function idbDo(mode, f) {
+    return idb().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction("b", mode), out = f(tx.objectStore("b"));
+        tx.oncomplete = function () { db.close(); res(out && out.v); }; tx.onerror = function () { db.close(); rej(tx.error); };
+      });
+    });
+  }
+  function bkList() {
+    return idbDo("readonly", function (st) {
+      var o = { v: [] }; var rq = st.openCursor();
+      rq.onsuccess = function () { var c = rq.result; if (c) { o.v.push({ k: String(c.key), n: c.value && c.value.n, at: c.value && c.value.at }); c.continue(); } };
+      return o;
+    });
+  }
+  function bkGet(k) { return idbDo("readonly", function (st) { var o = { v: null }; var rq = st.get(k); rq.onsuccess = function () { o.v = rq.result; }; return o; }); }
+  function bkSnap(k) {
+    if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST) || typeof packTxt != "function" || !S.sess || !S.sess.length) return Promise.resolve(false);
+    var json = JSON.stringify(Object.assign({}, S, { pend: {} })), n = S.sess.length;      /* même contenu que « Exporter » */
+    return packTxt(json).then(function (t) {
+      return idbDo("readwrite", function (st) { st.put({ t: t, at: Date.now(), n: n }, k); }).then(function () {
+        return bkList().then(function (L) {
+          var days = L.filter(function (x) { return /^\d{4}-\d\d-\d\d$/.test(x.k); }).sort(function (x, y) { return x.k < y.k ? -1 : 1; });
+          var imp = L.filter(function (x) { return / avant import /.test(x.k); }).sort(function (x, y) { return x.k < y.k ? -1 : 1; });
+          var old = days.slice(0, Math.max(0, days.length - BKN)).concat(imp.slice(0, Math.max(0, imp.length - 3)));
+          return old.length ? idbDo("readwrite", function (st) { old.forEach(function (x) { st.delete(x.k); }); }) : null;
+        }).then(function () { bkCloud(k, t); return true; });
+      });
+    }).catch(function () { return false; });
+  }
+  function bkDaily() {
+    try {
+      var k = dayKey(); if (localStorage.getItem("res27bkd") === k) return;
+      bkSnap(k).then(function (ok) { if (ok) { try { localStorage.setItem("res27bkd", k); } catch (e) {} bkUI(); } });
+    } catch (e) {}
+  }
+  /* copie en ligne (quand ton compte est connecté) : users/{toi}/bk/{jour} */
+  function bkCloud(k, t) {
+    if (!CONFIGURED || !A || !/^\d{4}-\d\d-\d\d$/.test(k)) return;
+    var base2 = FSB + "projects/" + CFG.projectId + "/databases/(default)/documents/users/" + encodeURIComponent(A.uid) + "/bk";
+    fsReq("PATCH", base2 + "/" + k + "?currentDocument.exists=false", { fields: { j: { stringValue: t } } }).catch(function () {}).then(function () {
+      return fsReq("GET", base2 + "?pageSize=100&mask.fieldPaths=n");
+    }).then(function (j) {
+      var ids = ((j && j.documents) || []).map(function (d) { return d.name.split("/").pop(); }).sort();
+      return Promise.all(ids.slice(0, Math.max(0, ids.length - BKN)).map(function (id) { return fsReq("DELETE", base2 + "/" + id).catch(function () {}); }));
+    }).catch(function () {});
+  }
+  /* avant chaque import, une copie de sécurité de ta progression actuelle */
+  document.addEventListener("click", function (e) {
+    try {
+      var b = e.target && e.target.closest && e.target.closest("#im");
+      if (b && b.dataset.arm) { var d = new Date(); bkSnap(dayKey() + " avant import " + String(d.getHours()).padStart(2, "0") + "h" + String(d.getMinutes()).padStart(2, "0")).then(bkUI); }
+    } catch (x) {}
+  }, true);
+  function fmtK(k) { var m = /^(\d{4})-(\d\d)-(\d\d)(.*)$/.exec(k); if (!m) return k; var j = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."][new Date(+m[1], +m[2] - 1, +m[3]).getDay()]; return j + " " + m[3] + "/" + m[2] + (m[4] ? " ·" + m[4] : ""); }
+  function bkUI() {
+    var jx = document.getElementById("jx"); if (!jx) return;
+    var box = document.getElementById("rsbk");
+    if (!box) {
+      box = document.createElement("div"); box.id = "rsbk"; box.style.marginTop = "12px";
+      box.innerHTML = '<p style="margin:0 0 6px"><b>🗂 Sauvegardes automatiques</b><br><span class="mu">Une par jour, gardées 14 jours, plus une copie avant chaque import. Pour revenir en arrière : choisis, touche « Préparer », puis « Importer » deux fois.</span></p>' +
+        '<select id="rsbks" aria-label="Sauvegarde à restaurer" style="max-width:100%"></select> <button class="btn" id="rsbkg" type="button">Préparer</button>';
+      jx.parentNode.insertBefore(box, jx.nextSibling);
+      box.querySelector("#rsbkg").onclick = function () {
+        var k = box.querySelector("#rsbks").value; if (!k) return;
+        bkGet(k).then(function (v) {
+          if (!v || !v.t) return;
+          jx.value = v.t;
+          try { jx.dispatchEvent(new Event("input", { bubbles: true })); } catch (x) {}
+          var im = document.getElementById("im"); if (im) im.scrollIntoView({ block: "center" });
+          try { toast("Sauvegarde du " + fmtK(k) + " prête : touche « Importer » deux fois."); } catch (x) {}
+        });
+      };
+    }
+    bkList().then(function (L) {
+      L.sort(function (x, y) { return x.k < y.k ? 1 : -1; });
+      var sel = box.querySelector("#rsbks");
+      sel.innerHTML = L.length ? L.map(function (x) { return '<option value="' + x.k.replace(/"/g, "") + '">' + fmtK(x.k) + (x.n ? " · " + x.n + " séances" : "") + "</option>"; }).join("") : '<option value="">Première sauvegarde demain matin</option>';
+    }).catch(function () {});
+  }
+
+  /* ---------- temps d'étude compté par le chrono ---------- */
+  /* On suit les blocs de travail du chrono (même app fermée : le chrono avance tout seul), jour par jour.
+     Les minutes vont dans « Minutes d’étude » du bilan du soir, sauf si tu y as écrit autre chose toi-même. */
+  var LSW = "res27wk", CAP = 4 * 3600e3;
+  function wkLoad() { try { return JSON.parse(localStorage.getItem(LSW) || "null") || { d: {}, s: null, af: {} }; } catch (e) { return { d: {}, s: null, af: {} }; } }
+  function wkSave(w) { try { localStorage.setItem(LSW, JSON.stringify(w)); } catch (e) {} }
+  function wkAdd(w, a, b) {
+    while (a < b) {
+      var d = new Date(a), next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(), e = Math.min(b, next), k = d.toLocaleDateString("sv-SE");
+      w.d[k] = (w.d[k] || 0) + (e - a) / 1000; a = e;
+    }
+  }
+  function wkTick() {
+    var w = wkLoad(), now = Date.now(), o = null;
+    try { o = JSON.parse(localStorage.getItem("res27tmr") || "null"); } catch (e) {}
+    var sp = w.s;
+    if (sp && sp.run && +sp.end > 0 && (sp.m === "w" || sp.m === "r") && now > sp.t) {
+      var from = sp.t, to = Math.min(now, sp.t + CAP), m = sp.m, e = +sp.end;
+      while (e <= from) { m = m === "w" ? "r" : "w"; e += (m === "w" ? 3000 : 600) * 1000; }
+      var t = from;
+      while (t < to) { var seg = Math.min(e, to); if (m === "w") wkAdd(w, t, seg); if (seg >= to) break; t = e; m = m === "w" ? "r" : "w"; e = t + (m === "w" ? 3000 : 600) * 1000; }
+    }
+    w.s = o ? { t: now, run: !!o.run, m: o.m, end: +o.end } : null;
+    var lim = new Date(now - 90 * 86400e3).toLocaleDateString("sv-SE");
+    Object.keys(w.d).forEach(function (k) { if (k < lim) delete w.d[k]; });
+    wkSave(w);
+    return w;
+  }
+  function wkFill(force) {
+    try {
+      if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST) || typeof realDay != "function" || typeof iso != "function") return;
+      var w = wkTick(), k = iso(realDay()), mins = Math.round((w.d[new Date().toLocaleDateString("sv-SE")] || 0) / 60);
+      if (k !== new Date().toLocaleDateString("sv-SE")) return;
+      var L = S.log && S.log[k], cur0 = L && L.m != null ? String(L.m) : "", auto = w.af[k] != null ? String(w.af[k]) : null;
+      var mine = cur0 === "" || (auto !== null && cur0 === auto);
+      if (mins > 0 && mine && String(mins) !== cur0 && (force || cur0 === "" || mins - (+cur0 || 0) >= 5)) {
+        var lm = document.getElementById("lm");
+        if (lm && typeof cur != "undefined" && cur === realDay()) {
+          lm.value = String(mins); lm.dispatchEvent(new Event("input", { bubbles: true }));   /* même chemin que si tu l'écrivais */
+          w.af[k] = mins; wkSave(w);
+        }
+      }
+      wkChart();
+    } catch (e) {}
+  }
+  function wkChart() {
+    try {
+      var lm = document.getElementById("lm"); if (!lm || typeof S == "undefined" || !S || typeof realDay != "function" || typeof iso != "function") return;
+      var box = document.getElementById("rswk");
+      if (!box) { box = document.createElement("div"); box.id = "rswk"; box.style.marginTop = "10px"; lm.parentNode.insertBefore(box, lm.nextSibling); }
+      var r0 = realDay(), D = [], max = 60, tot = 0, nd = 0;
+      for (var i = 6; i >= 0; i--) { var k = iso(r0 - i), v = +((S.log && S.log[k] && S.log[k].m) || 0); D.push({ k: k, v: v }); tot += v; if (v > 0) nd++; if (v > max) max = v; }
+      var W = 280, H = 96, bw = 28, gap = (W - 7 * bw) / 6, J = ["D", "L", "M", "M", "J", "V", "S"];
+      var bars = D.map(function (x, i) {
+        var h = Math.round((H - 30) * x.v / max), X = Math.round(i * (bw + gap)), Y = H - 16 - h, p = x.k.split("-"), dj = J[new Date(+p[0], +p[1] - 1, +p[2]).getDay()];
+        return '<rect x="' + X + '" y="' + Y + '" width="' + bw + '" height="' + Math.max(h, 2) + '" rx="5" fill="' + (i === 6 ? "var(--ac)" : "color-mix(in srgb,var(--ac) 45%,transparent)") + '"/>' +
+          (x.v ? '<text x="' + (X + bw / 2) + '" y="' + (Y - 4) + '" text-anchor="middle" font-size="10" fill="var(--mu)">' + (x.v >= 60 ? Math.floor(x.v / 60) + "h" + String(x.v % 60).padStart(2, "0") : x.v) + "</text>" : "") +
+          '<text x="' + (X + bw / 2) + '" y="' + (H - 2) + '" text-anchor="middle" font-size="11" fill="var(--mu)">' + dj + "</text>";
+      }).join("");
+      var hm = function (m) { return Math.floor(m / 60) + " h " + String(Math.round(m % 60)).padStart(2, "0"); };
+      box.innerHTML = '<p class="mu" style="margin:0 0 4px">⏱ <b>Temps d’étude, 7 derniers jours</b> · total ' + hm(tot) + (nd ? " · moyenne " + hm(tot / nd) + " par jour travaillé" : "") + '</p>' +
+        '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" style="max-width:340px;display:block" role="img" aria-label="Minutes d’étude des 7 derniers jours">' + bars + "</svg>" +
+        '<p class="mu" style="margin:4px 0 0;font-size:12.5px">Compté par le chrono (blocs de 50 min). Tu peux corriger le chiffre du jour : il ne sera plus changé.</p>';
+    } catch (e) {}
+  }
+
+  /* ---------- démarrage ---------- */
+  function boot() {
+    try { document.title = "Résidanat 2027"; } catch (e) {}
+    acct(); if (A || !CONFIGURED) setTimeout(askNotify, 3000);
+    tmrSync(); setInterval(function () { tmrSync(); wkTick(); }, 2000);
+    setTimeout(act, 900);
+    setTimeout(function () { try { if (N && N.bootOk && document.querySelector(".tabs") && typeof S != "undefined" && S && typeof render == "function") N.bootOk(); } catch (e) {} }, 6000);
+    setTimeout(function () { bkUI(); bkDaily(); }, 15000); setInterval(bkDaily, 1800000);
+    setTimeout(function () { wkFill(true); }, 2500); setInterval(function () { wkFill(false); }, 30000);
+    setTimeout(remSync, 4000); setInterval(remSync, 600000);
+    if (pcCan()) { setInterval(pcTick, 20000); document.addEventListener("click", function once() { document.removeEventListener("click", once, true); pcAsk(); }, true); }
+    document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") { tmrSync(); remSync(); wkFill(true); } else { acct(); act(); wkFill(true); bkDaily(); } });
+    if (!N && CONFIGURED && "serviceWorker" in navigator && location.protocol === "https:") { try { navigator.serviceWorker.register("sw.js").catch(function () {}); } catch (e) {} }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
+  function back() {
+    try {
+      if (document.getElementById("rsl")) return false;
+      var nf = document.getElementById("nf"), nts = document.getElementById("nts");
+      if ((nf && !nf.hidden) || (nts && !nts.hidden)) { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; }
+      if (typeof tab != "undefined" && tab !== "a") { var j = document.querySelector('.tabs button[data-t="a"]'); if (j) { j.click(); return true; } }
+    } catch (e) {}
+    return false;
+  }
+  /* copie dans le presse-papiers par le téléphone lui-même (les apps Android bloquent souvent la copie web) */
+  if (N && typeof N.copy === "function" && navigator.clipboard) {
+    try {
+      Object.defineProperty(navigator.clipboard, "writeText", { configurable: true, value: function (t) { try { N.copy(String(t)); return Promise.resolve(); } catch (e) { return Promise.reject(e); } } });
+      Object.defineProperty(navigator.clipboard, "write", { configurable: true, value: function (items) {
+        try { var it = items && items[0]; if (!it || !it.getType) return Promise.reject(new Error("rien à copier"));
+          return Promise.resolve(it.getType("text/plain")).then(function (b) { return b.text(); }).then(function (t) { N.copy(t); });
+        } catch (e) { return Promise.reject(e); } } });
+    } catch (e) {}
+  }
+  window.RES_APP = { version: 1, signedIn: function () { return !!A; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+})();
