@@ -641,8 +641,9 @@
     if (!wkOn() || tmBusy) return Promise.resolve();
     if (!force && (Date.now() - tmPollT < 10000 || document.visibilityState === "hidden")) return Promise.resolve();
     tmPollT = Date.now(); tmBusy = true;
-    return fsReq("GET", tmUrl()).then(function (doc) {
-      var r = null; try { r = JSON.parse(doc.fields.j.stringValue); } catch (e) {}
+    return fsReq("GET", tmUrl().replace(/\/now$/, "") + "?pageSize=5").then(function (j) {   /* même lecture (liste) que le reste de la synchro */
+      var r = null;
+      ((j && j.documents) || []).forEach(function (doc) { if (/\/now$/.test(doc.name)) { try { r = JSON.parse(doc.fields.j.stringValue); } catch (e) {} } });
       if (!r || !r.at) return;
       var l = tmA || tmLoad();
       if (!l || r.at > l.at) { tmStore(r); tmAlign(); }
@@ -659,7 +660,12 @@
     acct(); if (A || !CONFIGURED) setTimeout(askNotify, 3000);
     tmrSync(); setInterval(function () { tmAlign(); tmPull(false); tmrSync(); wkTick(); }, 2000); setTimeout(function () { tmPull(true); }, 1500);
     setTimeout(act, 900);
-    setTimeout(function () { try { if (N && N.bootOk && document.querySelector(".tabs") && typeof S != "undefined" && S && typeof render == "function") N.bootOk(); } catch (e) {} }, 6000);
+    /* « l'app a bien démarré » : confirmé dès que le programme est affiché (avant : après 6 s, et une app refermée
+       plus tôt faisait croire au téléphone que la nouvelle version ne marchait pas → retour à l'ancienne) */
+    (function bootOk(n) {
+      try { if (N && N.bootOk && document.querySelector(".tabs") && typeof S != "undefined" && S && typeof render == "function") { N.bootOk(); return; } } catch (e) {}
+      if (n < 40) setTimeout(function () { bootOk(n + 1); }, 500);
+    })(0);
     setTimeout(function () { bkUI(); bkDaily(); }, 15000); setInterval(bkDaily, 1800000);
     setTimeout(function () { wkFill(true); }, 2500); setInterval(function () { wkFill(false); }, 30000);
     setTimeout(remSync, 4000); setInterval(remSync, 600000);
@@ -687,5 +693,5 @@
         } catch (e) { return Promise.reject(e); } } });
     } catch (e) {}
   }
-  window.RES_APP = { version: 3, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+  window.RES_APP = { version: 4, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
 })();
