@@ -324,7 +324,8 @@
     remList().forEach(function (r) { if (now >= r.at && now - r.at < 600000) pcShow(r.id + "@" + r.at, r.t, r.b); });
   }
 
-  /* rappels : jour de garde (avant le départ) et bilan du soir ; calculés sans rien changer au programme */
+  /* rappels : garde (avant le départ), bilan du soir, prières, salle, routine, marche, coucher, impression des résumés ;
+     calculés sans rien changer au programme */
   function at(isoDay, hm) { var d = isoDay.split("-"), h = hm.split(":"); return new Date(+d[0], +d[1] - 1, +d[2], +h[0], +h[1], 0, 0).getTime(); }
   /* heure du bilan : lue sur ta journée affichée (aujourd'hui), sinon post-garde 21:30 (21:50 les post-gardes avec salle), repos 22:05 */
   function bilanHM(d, t) {
@@ -337,6 +338,35 @@
     } catch (e) {}
     return t === "P" ? "21:30" : "22:05";
   }
+  /* ---------- la journée du programme : prières, salle, routine, marche, coucher ----------
+     Mêmes heures que la ligne du temps de l'onglet Jour (calculées avec les fonctions de l'app), sans rien y changer. */
+  function hmPlus(x, m) { var a = String(x).split(":").map(Number), v = a[0] * 60 + a[1] + m; return v < 0 ? "" : String(Math.floor(v / 60)).padStart(2, "0") + ":" + String(v % 60).padStart(2, "0"); }
+  function dayRows(d) {
+    var P = getPlan(d); if (!P || !P.t || !Array.isArray(P.blocs)) return [];
+    var PT = prTimes(d), gy = gymElig(S, d, P.t, P.tl, P.rest);
+    var tr = tlRows(P.t, P.tl, P.rest, gy, P.blocs.some(function (b) { return b.some(function (x) { return x.dx; }); }));
+    var rows = d >= RX0 ? rxRows(tr, P.t, P.tl, P.rest, gy, PT.m) : tr, k = iso(d), today = d === realDay();
+    return rows.map(function (r, i) {
+      var hh = r[0];
+      if (r[3]) {
+        if (PT[r[3]]) hh = PT[r[3]];
+        else {
+          var m = /^([fdami])\+(\d+)$/.exec(r[3]), g = /^([GH])(\d+)$/.exec(r[3]);
+          if (m) hh = hmPlus(PT[m[1]], +m[2]);
+          else if (g) { var b0 = g[1] == "G" ? "16:15" : "17:05", a1 = hmPlus(PT.a, 10); hh = hmPlus(a1 > b0 ? a1 : b0, +g[2]); }
+        }
+      }
+      if (P.t == "R" && !P.tl && /^Bloc 7/.test(r[1]) && hmPlus(PT.m, 45) > hh) hh = hmPlus(PT.m, 45);
+      if (today && r[2] != "b" && typeof dsSh == "function") hh = dsSh(k, r, hh, P.t);   /* « Je commence maintenant » (jamais les prières ni le coucher) */
+      return { hh: hh, l: r[1], k: r[2], key: r[3] || "", i: i };
+    }).sort(function (a, b) { return a.hh < b.hh ? -1 : a.hh > b.hh ? 1 : a.i - b.i; });
+  }
+  /* sur le téléphone, chaque sorte de rappel garde sa place : le suivant remplace le précédent (pas d'accumulation) */
+  function jh(x) { var h = 0; for (var i = 0; i < x.length; i++) h = (31 * h + x.charCodeAt(i)) | 0; return h; }
+  function slotId(id, slot) { return id + String.fromCharCode(0x100 + ((slot - 31 * jh(id)) & 0xff)); }
+  var SL = { P: 0x20, T: 0x21, S: 0x22, I: 0x23 }, PRN = { f: "Fajr", d: "Dhuhr", a: "Asr", m: "Maghrib", i: "Isha" };
+  function prName(l) { return /^Jumu/.test(l) ? "Jumu’a" : String(l).split(" ")[0]; }
+
   function remList() {
     var L = [];
     try {
@@ -354,6 +384,27 @@
         } else {
           L.push({ id: "remB" + i, at: at(k, bilanHM(d, t)), t: "🌙 Bilan du soir", b: "Coche ce que tu as fait aujourd’hui : l’app reporte le reste." });
         }
+        var add = function (id, hm, tt, bb, slot) { if (/^\d\d:\d\d$/.test(hm)) L.push({ id: slotId(id, slot), at: at(k, hm), t: tt, b: bb }); };
+        var R = []; try { R = dayRows(d); } catch (e) {}
+        var have = {};
+        R.forEach(function (r) {
+          if (r.k === "p") { have[r.key] = 1; add("remP" + i + r.key, r.hh, "🕌 " + prName(r.l) + " · " + r.hh, / · /.test(r.l) ? r.l : "C’est l’heure de la prière.", SL.P); }
+          else if (r.k === "g") add("remT" + i + "g" + r.i, hmPlus(r.hh, -15), "🏋️ Salle à " + r.hh, "Dans 15 min : prépare ton sac.", SL.T);
+          else if (r.k === "w" && /^Routine Rx Training/.test(r.l)) add("remT" + i + "w" + r.i, r.hh, "🤸 Routine Rx Training", r.l, SL.T);
+          else if (r.k === "k") add("remT" + i + "k" + r.i, r.hh, "🚶 " + r.l.split(" · ")[0], r.l, SL.T);
+          else if (/^Sommeil$/.test(r.l) && r.hh >= "20:00") add("remS" + i, hmPlus(r.hh, -30), "🌙 Prépare-toi à dormir", "Écrans éteints, lumière douce : au lit à " + r.hh + ".", SL.S);
+        });
+        try {   /* à la garde : les prières de la nuit et du matin, qui ne sont pas dans la journée du programme */
+          var PT = prTimes(d), gk = t === "G" ? ["m", "i"] : t === "P" ? ["f"] : [];
+          gk.forEach(function (key) { if (!have[key]) add("remP" + i + key, PT[key], "🕌 " + PRN[key] + " · " + PT[key], "À la garde : c’est l’heure de la prière.", SL.P); });
+        } catch (e) {}
+        if (t === "G") {
+          var nm = "";
+          try { if (S.grs && S.grs.k === k && Array.isArray(S.grs.l) && typeof C != "undefined") nm = S.grs.l.map(function (c) { return C[c] && C[c].c; }).filter(Boolean).join(" · "); } catch (e) {}
+          add("remI" + i, "09:00", "🖨️ Garde aujourd’hui : imprime tes résumés", nm ? nm + "." : "Ouvre l’app : la carte « Résumés pour ta garde » te donne la liste.", SL.I);
+        } else {
+          try { if (ty(S, d + 1) === "G") add("remV" + i, "20:00", "🖨️ Garde demain", "Prévois l’impression de tes résumés : la liste sera dans l’app demain matin.", SL.I); } catch (e) {}
+        }
       }
     } catch (e) {}
     return L;
@@ -362,9 +413,12 @@
     if (!N) return;
     try {
       if (typeof S == "undefined" || !S || (typeof TEST != "undefined" && TEST)) return;
+      var all = remList(), sig = (N.version ? N.version() : "") + "|" + JSON.stringify(all);
+      if (localStorage.getItem("res27remsig") === sig) return;    /* rien n'a changé : on ne reprogramme pas tout */
       N.cancel("rem");
       var now = Date.now();
-      remList().forEach(function (r) { if (r.at > now) N.schedule(r.id, r.at, r.t, r.b, "rappels"); });
+      all.forEach(function (r) { if (r.at > now) N.schedule(r.id, r.at, r.t, r.b, "rappels"); });
+      try { localStorage.setItem("res27remsig", sig); } catch (e) {}
     } catch (e) {}
   }
 
@@ -693,5 +747,5 @@
         } catch (e) { return Promise.reject(e); } } });
     } catch (e) {}
   }
-  window.RES_APP = { version: 5, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+  window.RES_APP = { version: 6, dayRows: dayRows, slotOf: function (id) { return 1000 + (jh(id) & 0xff); }, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
 })();

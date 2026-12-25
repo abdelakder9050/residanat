@@ -14,6 +14,9 @@ L'ancien artefact Claude « pre » n'est plus utilisé : ne fais **aucune** modi
 - Avant toute publication qui touche `index.html`, vérifie que le programme est identique jour par jour
   (`getPlan(d)` pour chaque jour de `S.start` à `S.exam`) entre l'ancienne et la nouvelle version, sauf le changement demandé.
 - `res-cloud.js` (synchro Firebase, notifications, chrono, sauvegardes) ne modifie jamais le programme.
+- Rappels (prières, salle, routine Rx, marche, coucher, impression des résumés, garde, bilan) : `dayRows(d)` dans
+  `res-cloud.js` recalcule la ligne du temps de l'onglet Jour avec les fonctions de l'app (`getPlan`, `prTimes`,
+  `tlRows`, `rxRows`, `gymElig`). Si la ligne du temps change dans `index.html`, garde `dayRows` identique (test : t_rem2).
 
 ## Publier une modification (sans réinstaller sur le téléphone ni sur le PC)
 1. Modifie le fichier voulu.
