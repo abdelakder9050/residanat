@@ -580,17 +580,91 @@
   }
 
   /* ---------- démarrage ---------- */
+  /* ---------- chrono partagé : le téléphone et le PC suivent le même chrono ----------
+     Chaque geste sur le chrono (Démarrer, Pause, Reprendre, ↺, ou « Pause » de la notification) crée un repère
+     {m, s, end, run, reset, at, dev} enregistré en ligne (users/{uid}/tmr/now). Les autres appareils l'adoptent,
+     puis chacun déroule le même enchaînement 50 min / 10 min à partir de ce repère : rien n'est écrit aux
+     changements automatiques de phase. Sans compte (ou en essai), le chrono reste comme avant. */
+  var LSTA = "res27tmrA", tmA = null, tmPollT = 0, tmBusy = false;
+  function tmOn() {
+    return wkOn() && typeof T != "undefined" && !!T && typeof tSave == "function" && typeof show == "function" && typeof window.tick == "function";
+  }
+  function tmLoad() { try { return JSON.parse(localStorage.getItem(LSTA) || "null"); } catch (e) { return null; } }
+  function tmStore(a) { tmA = a; try { localStorage.setItem(LSTA, JSON.stringify(a)); } catch (e) {} }
+  function tmUrl() { return FSB + "projects/" + CFG.projectId + "/databases/(default)/documents/users/" + encodeURIComponent(A.uid) + "/tmr/now"; }
+  function tmPush(a) { return wkOn() ? fsReq("PATCH", tmUrl(), { fields: { j: { stringValue: JSON.stringify(a) } } }).catch(function () {}) : Promise.resolve(); }
+  function tmMark() {
+    try {
+      if (!tmOn()) return;
+      var raw = null; try { raw = localStorage.getItem("res27tmr"); } catch (e) {}
+      var a = { run: !!T.h, m: T.m === "r" ? "r" : "w", s: Math.max(0, Math.round(+T.s || 0)), end: +T.end || 0, reset: !raw, at: Date.now(), dev: wkDev() };
+      tmStore(a); tmPush(a);
+    } catch (e) {}
+  }
+  function tmCanon(a, now) {
+    var m = a.m === "r" ? "r" : "w", end = +a.end, g = 0;
+    while (now > end && g++ < 1000) { m = m === "w" ? "r" : "w"; end += (m === "w" ? 3000 : 600) * 1000; }
+    return { m: m, end: end, s: Math.max(0, Math.round((end - now) / 1000)) };
+  }
+  function tmTexts(go) {
+    var g = document.getElementById("go"), n = document.getElementById("nwgo");
+    if (g) g.textContent = go;
+    if (n) n.textContent = T.h ? "Mettre le chrono en pause" : "Démarrer le chrono";
+  }
+  function tmAlign() {   /* met le chrono de cet appareil sur le repère (sans rien changer s'il y est déjà) */
+    try {
+      if (!tmOn() || !tmA) return;
+      var a = tmA, raw = null;
+      if (a.run && +a.end > 0) {
+        var c = tmCanon(a, Date.now());
+        if (!T.h || T.m !== c.m || Math.abs((+T.end || 0) - c.end) > 1500) {
+          clearInterval(T.h); T.m = c.m; T.end = c.end; T.s = c.s; T.h = setInterval(window.tick, 1000);
+          tmTexts("Pause"); tSave(); show();
+        }
+      } else if (a.reset) {
+        try { raw = localStorage.getItem("res27tmr"); } catch (e) {}
+        if (T.h || raw || T.m !== "w" || T.s !== 3000) {
+          clearInterval(T.h); T.h = 0; T.m = "w"; T.s = 3000; T.end = 0;
+          try { localStorage.removeItem("res27tmr"); } catch (e) {}
+          tmTexts("Démarrer"); show();
+        }
+      } else {
+        var m = a.m === "r" ? "r" : "w", s = Math.max(0, Math.round(+a.s || 0));
+        if (T.h || T.m !== m || Math.abs(T.s - s) > 1) {
+          clearInterval(T.h); T.h = 0; T.m = m; T.s = s;
+          tmTexts(s < (m === "w" ? 3000 : 600) ? "Reprendre" : "Démarrer"); tSave(); show();
+        }
+      }
+    } catch (e) {}
+  }
+  function tmPull(force) {   /* lit le repère en ligne : toutes les 10 s quand l'app est à l'écran, tout de suite au retour */
+    if (!wkOn() || tmBusy) return Promise.resolve();
+    if (!force && (Date.now() - tmPollT < 10000 || document.visibilityState === "hidden")) return Promise.resolve();
+    tmPollT = Date.now(); tmBusy = true;
+    return fsReq("GET", tmUrl()).then(function (doc) {
+      var r = null; try { r = JSON.parse(doc.fields.j.stringValue); } catch (e) {}
+      if (!r || !r.at) return;
+      var l = tmA || tmLoad();
+      if (!l || r.at > l.at) { tmStore(r); tmAlign(); }
+      else if (l.at > r.at && l.dev === wkDev()) tmPush(l);   /* notre geste, plus récent, n'est pas arrivé en ligne : on le renvoie */
+    }).catch(function () {}).then(function () { tmBusy = false; });
+  }
+  document.addEventListener("click", function (e) {
+    try { var b = e.target && e.target.closest && e.target.closest("#go,#rs"); if (b) setTimeout(tmMark, 0); } catch (x) {}
+  }, true);
+
   function boot() {
     try { document.title = "Résidanat 2027"; } catch (e) {}
+    tmA = tmLoad();
     acct(); if (A || !CONFIGURED) setTimeout(askNotify, 3000);
-    tmrSync(); setInterval(function () { tmrSync(); wkTick(); }, 2000);
+    tmrSync(); setInterval(function () { tmAlign(); tmPull(false); tmrSync(); wkTick(); }, 2000); setTimeout(function () { tmPull(true); }, 1500);
     setTimeout(act, 900);
     setTimeout(function () { try { if (N && N.bootOk && document.querySelector(".tabs") && typeof S != "undefined" && S && typeof render == "function") N.bootOk(); } catch (e) {} }, 6000);
     setTimeout(function () { bkUI(); bkDaily(); }, 15000); setInterval(bkDaily, 1800000);
     setTimeout(function () { wkFill(true); }, 2500); setInterval(function () { wkFill(false); }, 30000);
     setTimeout(remSync, 4000); setInterval(remSync, 600000);
     if (pcCan()) { setInterval(pcTick, 20000); document.addEventListener("click", function once() { document.removeEventListener("click", once, true); pcAsk(); }, true); }
-    document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") { tmrSync(); remSync(); wkFill(true); } else { acct(); act(); wkFill(true); bkDaily(); } });
+    document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") { tmrSync(); remSync(); wkFill(true); } else { acct(); act(); tmPull(true); wkFill(true); bkDaily(); } });
     if (!N && CONFIGURED && "serviceWorker" in navigator && location.protocol === "https:") { try { navigator.serviceWorker.register("sw.js").catch(function () {}); } catch (e) {} }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
@@ -613,5 +687,5 @@
         } catch (e) { return Promise.reject(e); } } });
     } catch (e) {}
   }
-  window.RES_APP = { version: 2, signedIn: function () { return !!A; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+  window.RES_APP = { version: 3, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
 })();

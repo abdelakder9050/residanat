@@ -24,11 +24,14 @@ L'ancien artefact Claude « pre » n'est plus utilisé : ne fais **aucune** modi
 
 ## Données (Firebase, projet `residanat-a3fba`)
 - `users/{uid}/res/*` : progression ; `users/{uid}/bk/*` : sauvegarde quotidienne (14 jours) ;
-  `users/{uid}/wk/{appareil}` : minutes du chrono de chaque appareil (le temps d'étude du jour est leur somme).
+  `users/{uid}/wk/{appareil}` : minutes du chrono de chaque appareil (le temps d'étude du jour est leur somme) ;
+  `users/{uid}/tmr/now` : chrono partagé — dernier geste (Démarrer/Pause/Reprendre/↺) ; chaque appareil en déroule
+  le même enchaînement 50/10 min, rien n'est écrit aux changements automatiques de phase.
 - Règles : chaque compte ne lit et n'écrit que `users/{son uid}`. Les inscriptions sont désactivées.
 
 ## Ce qui n'est pas ici
 - Le code natif (APK Android, coque PC) et la **clé de signature de l'APK** sont dans la copie privée
   « Residanat2027-projet-prive.zip » de Dr Abdelkader. Demande-la-lui pour toute modification native.
   Une APK signée avec une autre clé ne s'installe pas par-dessus la sienne.
+- Pour refaire l'APK, prends `res-cloud.js` de ce dépôt (la version la plus récente), pas celui de la copie privée.
 - Ne mets jamais de clé de signature ni de mot de passe dans ce dépôt public.
