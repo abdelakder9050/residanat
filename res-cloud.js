@@ -240,7 +240,7 @@
       c.onclick = function () { try { sessionStorage.removeItem(LSK); } catch (x) {} location.reload(); };
       p.appendChild(c);
     }
-    try { if (N && N.version) { var vv = document.createElement("span"); vv.style.cssText = "display:block;font-size:12px;opacity:.7;margin-top:2px"; vv.textContent = "Version : " + N.version(); p.appendChild(vv); } } catch (x) {}
+    try { if (N && N.version) { var vv = document.createElement("span"); vv.style.cssText = "display:block;font-size:12px;opacity:.7;margin-top:2px"; vv.textContent = "Version : " + N.version() + (N.updInfo && N.updInfo() ? " — mise à jour : " + N.updInfo() : ""); p.appendChild(vv); } } catch (x) {}
   }
 
   /* ---------- notifications du téléphone (APK seulement) ---------- */
@@ -693,5 +693,5 @@
         } catch (e) { return Promise.reject(e); } } });
     } catch (e) {}
   }
-  window.RES_APP = { version: 4, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
+  window.RES_APP = { version: 5, signedIn: function () { return !!A; }, tmPull: tmPull, tmAlign: tmAlign, tmAnchor: function () { return tmA; }, wkPush: wkPush, wkPull: wkPull, wkDev: wkDev, bridge: function () { return { framed: FRAMED, ok: BR.ok, org: BR.org }; }, remSync: remSync, tmrSync: tmrSync, pcTick: pcTick, remList: remList, back: back, act: act, bkSnap: bkSnap, bkList: bkList, bkDaily: bkDaily, wkTick: wkTick, wkFill: wkFill };
 })();
